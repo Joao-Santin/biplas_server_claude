@@ -30,6 +30,12 @@ pub enum AppError {
     BadRequest(String),
     /// Falta ou está errado o header `x-api-key`.
     NaoAutorizado,
+    /// Sem sessão válida, ou usuário/senha errados.
+    NaoAutenticado(String),
+    /// A conta não pode fazer isso (não autorizada, ou não é o administrador).
+    Proibido(String),
+    /// O dado mudou desde que o programa o leu (ex.: outra pessoa salvou antes).
+    Conflito(String),
     /// Erro do PostgreSQL.
     Database(sqlx::Error),
     Internal(String),
@@ -64,6 +70,9 @@ impl std::fmt::Display for AppError {
             | AppError::Indisponivel(msg)
             | AppError::NotFound(msg)
             | AppError::BadRequest(msg)
+            | AppError::NaoAutenticado(msg)
+            | AppError::Proibido(msg)
+            | AppError::Conflito(msg)
             | AppError::Internal(msg) => write!(f, "{msg}"),
         }
     }
@@ -80,7 +89,9 @@ impl IntoResponse for AppError {
             AppError::Indisponivel(_) => StatusCode::SERVICE_UNAVAILABLE,
             AppError::NotFound(_) => StatusCode::NOT_FOUND,
             AppError::BadRequest(_) => StatusCode::BAD_REQUEST,
-            AppError::NaoAutorizado => StatusCode::UNAUTHORIZED,
+            AppError::NaoAutorizado | AppError::NaoAutenticado(_) => StatusCode::UNAUTHORIZED,
+            AppError::Proibido(_) => StatusCode::FORBIDDEN,
+            AppError::Conflito(_) => StatusCode::CONFLICT,
             AppError::Config(_) | AppError::Database(_) | AppError::Internal(_) => {
                 StatusCode::INTERNAL_SERVER_ERROR
             }

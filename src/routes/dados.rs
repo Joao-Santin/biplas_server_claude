@@ -24,7 +24,7 @@ struct Filtro {
     abertas: bool,
 }
 
-/// GET /api/dados/egestor/{produtos|categorias|composicoes|producao}[?abertas=true]
+/// GET /api/dados/egestor/{produtos|categorias|composicoes|producao|vendas}[?abertas=true]
 async fn listar(
     State(state): State<AppState>,
     Path(recurso): Path<String>,
@@ -33,6 +33,8 @@ async fn listar(
     let sql = match recurso.as_str() {
         "produtos" => "SELECT COALESCE(jsonb_agg(dados ORDER BY codigo), '[]')::text FROM egestor_produtos",
         "categorias" => "SELECT COALESCE(jsonb_agg(dados ORDER BY codigo), '[]')::text FROM egestor_categorias",
+        // Pedidos de venda em orçamento, com os itens.
+        "vendas" => "SELECT COALESCE(jsonb_agg(dados ORDER BY codigo), '[]')::text FROM egestor_vendas",
         "composicoes" => {
             "SELECT COALESCE(jsonb_agg(dados ORDER BY cod_produto), '[]')::text FROM egestor_composicoes"
         }
@@ -42,7 +44,7 @@ async fn listar(
         "producao" => "SELECT COALESCE(jsonb_agg(dados ORDER BY codigo), '[]')::text FROM egestor_producao",
         _ => {
             return Err(AppError::NotFound(format!(
-                "Recurso \"{recurso}\" não existe. Use produtos, categorias, composicoes ou producao."
+                "Recurso \"{recurso}\" não existe. Use produtos, categorias, composicoes, producao ou vendas."
             )));
         }
     };

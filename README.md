@@ -43,6 +43,11 @@ opcional: o que não estiver configurado responde `503` explicando o que falta.
 | `GET|POST /api/panorama/simulacoes`, `DELETE /api/panorama/simulacoes/{id}` | Simulações (`{"cod_produto","quantidade"}`) |
 | `GET|PUT /api/panorama/parciais`, `DELETE /api/panorama/parciais/{op}/{linha}/{cod_produto}` | Realizado parcial das OPs (`{"op","linha","cod_produto","realizado","grupos": [{"volumes","qtd_volume"}, ...]}`; o realizado é sempre o total da linha, e com `grupos` o servidor o recalcula como a soma de volumes × qtd_volume) |
 | `GET /api/panorama/parciais/lancamentos?op=` | Cada confirmação de realizado da OP, com o total novo e o anterior (para mostrar quanto entrou de cada vez) |
+| `GET /api/panorama/contas/estado` | `{"tem_contas": bool}`: sem contas, o próximo cadastro vira o administrador |
+| `POST /api/panorama/contas/cadastro` | `{"usuario","senha"}`. A 1ª conta vira administradora e já entra (`{"pendente": false, "sessao": {"token","conta"}}`); as outras ficam `{"pendente": true}` até o administrador autorizar |
+| `POST /api/panorama/contas/entrar` | `{"usuario","senha"}` → `{"token","conta"}` (401 senha errada, 403 conta não autorizada). O token vai em `Authorization: Bearer` nas rotas de conta |
+| `GET /api/panorama/contas/eu`, `POST /api/panorama/contas/sair` | Conta da sessão (com as `telas` liberadas) / encerra a sessão |
+| `GET /api/panorama/contas`, `PUT|DELETE /api/panorama/contas/{id}` | Só o administrador: lista as contas; `{"aprovado"?, "telas"?}` autoriza/bloqueia e escolhe as telas (`resumo`, `necessidades`, `mao_de_obra`, `ops`, `alertas`, `produtos`, `historico`, `ativos`); apagar recusa o cadastro. Tirar a autorização encerra as sessões da conta. Mudanças avisam o recurso `contas` |
 | `/api/egestor/{recurso}` | Gateway direto da API do eGestor (para gravar no ERP ou consultar o que não é sincronizado): `/api/egestor/X` → `/v1/X`. Métodos, filtros (query), corpo e resposta passam sem alteração (inclui XML/PDF e multipart). Tabela de rotas em `src/egestor/mod.rs`. |
 | `GET /api/trello/cartoes` | Quadro com as listas configuradas e seus cartões (do banco) |
 | `GET /api/trello/listas/{lista}` | Uma lista: `aguardando-maquina`, `em-andamento`, `concluido` |
@@ -51,6 +56,10 @@ opcional: o que não estiver configurado responde `503` explicando o que falta.
 | `GET /api/historico/usuarios?programa=` | Nomes de usuário que aparecem no histórico |
 | `GET /api/clientes?programa=` | Programas abertos agora (conectados em `/api/notificacoes`), com usuário, máquina e IP |
 | `GET /api/fontes` | Fontes de dados cadastradas |
+| `GET|PUT /api/rh/afd` | AFD do relógio de ponto (Apurador de Ponto). `GET` devolve o arquivo como veio do relógio (204 se nunca foi enviado; `?versao=` para um antigo), com `x-afd-versao`, `x-afd-enviado-em` e `x-afd-nome` nos headers. `PUT` recebe o arquivo no corpo (nome em `x-afd-nome`); o mesmo conteúdo da versão atual não cria versão nova (`{"versao","enviado_em","novo"}`) |
+| `GET|PUT /api/rh/info-adicional` | Informações adicionais do RH (JSON do programa). `GET` → `{"versao","salvo_em","usuario","maquina","dados"}` (204 se vazio; `?versao=`). `PUT` `{"versao_base","forcar"?,"dados"}`: se alguém salvou depois de `versao_base`, responde 409 (a não ser com `"forcar": true`). A mesma tag em dois funcionários dá 400 |
+| `GET /api/rh/afd/versoes`, `GET /api/rh/info-adicional/versoes` | Envios/salvamentos anteriores (sem o conteúdo), mais recentes primeiro |
+| `GET /api/rh/funcionarios?tag=` | Funcionários do AFD atual com a tag de acesso, `ultimo_dia`, `ativo` e `teste`. Com `tag`, só quem tem aquela tag (para identificar alguém pela tag) |
 | `POST /api/eventos/{fonte}?tipo=...` | Recebe qualquer JSON de uma fonte e guarda no banco (a fonte é cadastrada no primeiro envio) |
 | `GET /api/eventos?fonte=&tipo=&pendentes=true&limite=50` | Eventos recebidos, mais recentes primeiro |
 | `PUT /api/eventos/{id}/processado` | Marca como processado; corpo opcional `{"erro": "..."}` |
@@ -109,6 +118,9 @@ Tabelas:
   `panorama_parciais`: dados do
   Panorama de Injetados. Ao sincronizar o eGestor, os parciais de OPs que
   fecharam (ou de linhas que mudaram de produto) são apagados.
+- `rh_afd`, `rh_info_adicional`: AFD e informações adicionais do Apurador de
+  Ponto (interface_rh3). Cada envio é uma versão nova (a mais recente vale);
+  as antigas ficam para recuperar algo.
 
 ## Estrutura
 
@@ -127,6 +139,7 @@ src/
 │   ├── mod.rs       # router geral, /health, x-api-key
 │   ├── dados.rs     # /api/dados/egestor/*
 │   ├── panorama.rs  # /api/panorama/*
+│   ├── rh.rs        # /api/rh/* (Apurador de Ponto: AFD, info adicional, tags)
 │   └── eventos.rs   # /api/fontes, /api/eventos
 ├── egestor/
 │   ├── mod.rs       # tabela de rotas + handler de proxy

@@ -1,7 +1,10 @@
+mod contas;
 mod dados;
 mod eventos;
 pub mod historico;
 mod panorama;
+mod perfis;
+mod rh;
 
 use axum::{
     Json, Router,
@@ -20,6 +23,9 @@ use crate::{egestor, error::AppError, sincronizacao, state::AppState, trello};
 /// - `/api/egestor/*`          — gateway para a API do eGestor
 /// - `/api/trello/*`           — quadro do Trello (cartões, listas, OPs)
 /// - `/api/fontes`, `/api/eventos` — dados recebidos de outras fontes (PostgreSQL)
+/// - `/api/panorama/contas/*` — contas e permissões do Panorama de Injetados
+/// - `/api/panorama/perfis/*` — perfis de visualização (filtros e colunas) de cada conta
+/// - `/api/rh/*`               — AFD e informações adicionais do Apurador de Ponto
 ///
 /// Tudo sob `/api` exige `x-api-key` quando `API_KEY` está definida.
 pub fn build(state: AppState) -> Router {
@@ -29,6 +35,9 @@ pub fn build(state: AppState) -> Router {
         .merge(eventos::router())
         .merge(dados::router())
         .merge(panorama::router())
+        .merge(contas::router())
+        .merge(perfis::router())
+        .merge(rh::router())
         .merge(historico::router())
         .merge(sincronizacao::router())
         .route_layer(middleware::from_fn_with_state(state.clone(), exigir_api_key));

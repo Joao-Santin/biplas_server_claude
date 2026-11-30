@@ -1,4 +1,5 @@
 //! Sincronização do eGestor: OPs em aberto (com o detalhe de cada uma),
+//! pedidos de venda em orçamento (com os itens),
 //! cadastro de produtos, composições e categorias.
 //!
 //! Tudo é lido primeiro e gravado no fim, numa transação só: quem lê o banco
@@ -18,6 +19,8 @@ use crate::{egestor::EgestorClient, error::AppError, state::AppState};
 
 /// Situação "em aberto" das OPs no eGestor.
 pub const SITUACAO_ABERTA: i64 = 10;
+/// Situação "Orçamento" dos pedidos de venda (50 = Venda).
+const SITUACAO_ORCAMENTO: i64 = 10;
 /// O eGestor limita a 60 requisições por minuto.
 const INTERVALO_MIN: Duration = Duration::from_millis(1050);
 const MAX_TENTATIVAS: u32 = 6;
@@ -161,6 +164,58 @@ fn citados_nas_ops(ops: &[Value]) -> Vec<i64> {
     codigos
 }
 
+/// Na listagem, `ativo` vem como booleano (vendas) ou 0/1 (OPs).
+fn ativo(v: &Value) -> bool {
+    !matches!(&v["ativo"], Value::Bool(false)) && v["ativo"].as_i64() != Some(0)
+}
+
+/// Orçamento com a tag "arquivado" (sem diferenciar maiúsculas) virou só
+/// arquivo: não conta como venda em aberto.
+fn arquivado(v: &Value) -> bool {
+    v["tags"].as_array().into_iter().flatten().filter_map(Value::as_str).any(|t| t.trim().eq_ignore_ascii_case("arquivado"))
+}
+
+/// Pedido de venda que conta: em orçamento, ativo e não arquivado.
+fn orcamento_valido(v: &Value) -> bool {
+    inteiro(&v["situacao"]) == Some(SITUACAO_ORCAMENTO) && ativo(v) && !arquivado(v)
+}
+
+/// Códigos dos pedidos de venda que contam (`orcamento_valido`). O eGestor ignora
+/// o filtro `situacao` da listagem de vendas: o filtro é feito aqui.
+fn orcamentos_da_lista(lista: &[Value]) -> Vec<i64> {
+    let mut codigos: Vec<i64> = lista
+        .iter()
+        .filter(|v| orcamento_valido(v))
+        .filter_map(|v| v["codigo"].as_i64())
+        .collect();
+    codigos.sort_unstable();
+    codigos.dedup();
+    codigos
+}
+
+/// Pedidos de venda em orçamento, com os itens (`de`..`ate` da barra de progresso).
+async fn ler_orcamentos(c: &mut Coletor<'_>, prog: &impl Fn(String, f32), de: f32, ate: f32) -> Result<Vec<Value>, AppError> {
+    let meio = de + (ate - de) * 0.2;
+    let lista = c
+        .todas_paginas("/v1/vendas", |p, u, _| {
+            prog(format!("Listando pedidos de venda (página {p}/{u})"), de + (meio - de) * p as f32 / u as f32)
+        })
+        .await?;
+    let codigos = orcamentos_da_lista(&lista);
+    let total = codigos.len().max(1);
+    let mut vendas = Vec::with_capacity(codigos.len());
+    for (i, cod) in codigos.iter().enumerate() {
+        prog(format!("Lendo orçamento {cod} ({}/{})", i + 1, codigos.len()), meio + (ate - meio) * i as f32 / total as f32);
+        match c.chamar(Method::GET, &format!("/v1/vendas/{cod}"), None).await? {
+            // Pode ter virado venda, sido arquivado ou excluído entre a listagem e o detalhe.
+            (200..=299, v) if orcamento_valido(&v) => vendas.push(v),
+            (200..=299 | 404 | 410, _) => {}
+            (status, v) => return Err(AppError::Egestor { status, body: format!("/v1/vendas/{cod}: {v}") }),
+        }
+    }
+    Ok(vendas)
+}
+
 pub async fn sincronizar(state: &AppState) -> Result<Value, AppError> {
     let db = state.db()?;
     let mut c = Coletor { api: state.egestor()?, ultima: None };
@@ -191,24 +246,34 @@ pub async fn sincronizar(state: &AppState) -> Result<Value, AppError> {
     abertas.sort_unstable();
     abertas.dedup();
 
-    // Detalhe de cada OP (5% – 50%).
+    // Detalhe de cada OP (5% – 40%).
     let mut ops = Vec::with_capacity(abertas.len());
     let total = abertas.len().max(1);
     for (i, cod) in abertas.iter().enumerate() {
         prog(
             format!("Lendo composição da OP {cod} ({}/{})", i + 1, abertas.len()),
-            0.05 + 0.45 * i as f32 / total as f32,
+            0.05 + 0.35 * i as f32 / total as f32,
         );
         ops.push(c.get(&format!("/v1/producao/{cod}")).await?);
     }
 
-    // Cadastro de produtos (50% – 93%).
+    // Cadastro de produtos (40% – 75%).
     let mut produtos = por_codigo(
         c.todas_paginas("/v1/produtos", |p, u, n| {
-            prog(format!("Lendo cadastro de produtos (página {p}/{u}, {n} produtos)"), 0.50 + 0.43 * p as f32 / u as f32)
+            prog(format!("Lendo cadastro de produtos (página {p}/{u}, {n} produtos)"), 0.40 + 0.35 * p as f32 / u as f32)
         })
         .await?,
     );
+
+    // Pedidos de venda em orçamento (75% – 93%). Se o eGestor falhar aqui, o resto
+    // da sincronização vale e ficam os orçamentos da sincronização anterior.
+    let orcamentos = match ler_orcamentos(&mut c, &prog, 0.75, 0.93).await {
+        Ok(v) => Some(v),
+        Err(e) => {
+            tracing::warn!("eGestor: não consegui ler os orçamentos de venda; ficam os anteriores: {e}");
+            None
+        }
+    };
 
     // Produtos das OPs que a listagem não trouxe (ex.: inativos) (93% – 95%).
     let faltantes: Vec<i64> = citados_nas_ops(&ops).into_iter().filter(|c| !produtos.contains_key(c)).collect();
@@ -260,6 +325,9 @@ pub async fn sincronizar(state: &AppState) -> Result<Value, AppError> {
     substituir(&mut tx, "egestor_composicoes", "cod_produto", composicoes.into_iter().collect()).await?;
     substituir(&mut tx, "egestor_categorias", "codigo", categorias.iter().map(|(k, v)| (*k, v.clone())).collect()).await?;
     substituir(&mut tx, "egestor_produtos", "codigo", produtos.iter().map(|(k, v)| (*k, v.clone())).collect()).await?;
+    if let Some(v) = &orcamentos {
+        substituir(&mut tx, "egestor_vendas", "codigo", por_codigo(v.iter().cloned()).into_iter().collect()).await?;
+    }
     gravar_ops(&mut tx, &ops, true).await?;
     gravar_ops(&mut tx, &fechadas.iter().map(|(_, v)| v.clone()).collect::<Vec<_>>(), false).await?;
     sqlx::query("UPDATE egestor_producao SET aberta = FALSE, atualizado_em = now() WHERE aberta AND NOT (codigo = ANY($1))")
@@ -279,6 +347,8 @@ pub async fn sincronizar(state: &AppState) -> Result<Value, AppError> {
         "produtos": produtos.len(),
         "composicoes": num_composicoes,
         "categorias": categorias.len(),
+        // `null` = não deu para ler nesta sincronização (ficaram os anteriores).
+        "orcamentos": orcamentos.as_ref().map(Vec::len),
         "parciais_descartados": descartados,
     }))
 }
@@ -358,6 +428,21 @@ mod tests {
         assert_eq!(mapa.len(), 2);
         assert_eq!(mapa[&1004]["insumos"], json!([{"codInsumo": "50"}, {"codInsumo": "140"}]));
         assert_eq!(mapa[&7]["produto"], "SEM");
+    }
+
+    #[test]
+    fn so_orcamentos_ativos_da_listagem() {
+        let lista = [
+            json!({"codigo": 775, "situacao": 10, "ativo": true}),
+            json!({"codigo": 22, "situacao": 50, "ativo": true}),
+            json!({"codigo": 30, "situacao": "10", "ativo": false}),
+            json!({"codigo": 12, "situacao": "10"}),
+            json!({"codigo": 775, "situacao": 10, "ativo": true}),
+            json!({"codigo": 40, "situacao": 10, "ativo": true, "tags": ["01-NEGOCIACAO", "ARQUIVADO"]}),
+            json!({"codigo": 41, "situacao": 10, "ativo": true, "tags": [" arquivado "]}),
+            json!({"codigo": 42, "situacao": 10, "ativo": true, "tags": ["ARQUIVADOS ANTIGOS"]}),
+        ];
+        assert_eq!(orcamentos_da_lista(&lista), [12, 42, 775]);
     }
 
     #[test]
