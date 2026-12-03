@@ -1,12 +1,12 @@
 //! Sincronização do eGestor: OPs em aberto (com o detalhe de cada uma),
-//! pedidos de venda em orçamento (com os itens),
+//! pedidos de venda em orçamento e concluídos (com os itens),
 //! cadastro de produtos, composições e categorias.
 //!
 //! Tudo é lido primeiro e gravado no fim, numa transação só: quem lê o banco
 //! nunca vê metade de uma sincronização.
 
 use std::{
-    collections::{BTreeMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     time::{Duration, Instant},
 };
 
@@ -19,8 +19,10 @@ use crate::{egestor::EgestorClient, error::AppError, state::AppState};
 
 /// Situação "em aberto" das OPs no eGestor.
 pub const SITUACAO_ABERTA: i64 = 10;
-/// Situação "Orçamento" dos pedidos de venda (50 = Venda).
+/// Situação "Orçamento" dos pedidos de venda.
 const SITUACAO_ORCAMENTO: i64 = 10;
+/// Situação "Venda" (pedido concluído).
+const SITUACAO_VENDA: i64 = 50;
 /// O eGestor limita a 60 requisições por minuto.
 const INTERVALO_MIN: Duration = Duration::from_millis(1050);
 const MAX_TENTATIVAS: u32 = 6;
@@ -180,6 +182,27 @@ fn orcamento_valido(v: &Value) -> bool {
     inteiro(&v["situacao"]) == Some(SITUACAO_ORCAMENTO) && ativo(v) && !arquivado(v)
 }
 
+/// Tem a tag "cancelado" (sem diferenciar maiúsculas).
+fn cancelado(v: &Value) -> bool {
+    v["tags"].as_array().into_iter().flatten().filter_map(Value::as_str).any(|t| t.trim().eq_ignore_ascii_case("cancelado"))
+}
+
+/// Venda concluída que conta para o consumo: situação "Venda", ativa, não arquivada nem cancelada.
+fn venda_concluida(v: &Value) -> bool {
+    inteiro(&v["situacao"]) == Some(SITUACAO_VENDA) && ativo(v) && !arquivado(v) && !cancelado(v)
+}
+
+/// Vendas concluídas da listagem, por código, com a linha da listagem de cada uma.
+fn concluidas_da_lista(lista: &[Value]) -> BTreeMap<i64, Value> {
+    por_codigo(lista.iter().filter(|v| venda_concluida(v)).cloned())
+}
+
+/// Códigos cujo detalhe precisa ser lido: os que não estão guardados ou cuja
+/// linha na listagem mudou desde a última leitura.
+fn concluidas_a_ler(lista: &BTreeMap<i64, Value>, guardadas: &HashMap<i64, Value>) -> Vec<i64> {
+    lista.iter().filter(|(cod, resumo)| guardadas.get(cod) != Some(resumo)).map(|(cod, _)| *cod).collect()
+}
+
 /// Códigos dos pedidos de venda que contam (`orcamento_valido`). O eGestor ignora
 /// o filtro `situacao` da listagem de vendas: o filtro é feito aqui.
 fn orcamentos_da_lista(lista: &[Value]) -> Vec<i64> {
@@ -193,19 +216,19 @@ fn orcamentos_da_lista(lista: &[Value]) -> Vec<i64> {
     codigos
 }
 
-/// Pedidos de venda em orçamento, com os itens (`de`..`ate` da barra de progresso).
-async fn ler_orcamentos(c: &mut Coletor<'_>, prog: &impl Fn(String, f32), de: f32, ate: f32) -> Result<Vec<Value>, AppError> {
-    let meio = de + (ate - de) * 0.2;
-    let lista = c
-        .todas_paginas("/v1/vendas", |p, u, _| {
-            prog(format!("Listando pedidos de venda (página {p}/{u})"), de + (meio - de) * p as f32 / u as f32)
-        })
-        .await?;
-    let codigos = orcamentos_da_lista(&lista);
+/// Pedidos de venda em orçamento da listagem, com os itens (`de`..`ate` da barra de progresso).
+async fn ler_orcamentos(
+    c: &mut Coletor<'_>,
+    lista: &[Value],
+    prog: &impl Fn(String, f32),
+    de: f32,
+    ate: f32,
+) -> Result<Vec<Value>, AppError> {
+    let codigos = orcamentos_da_lista(lista);
     let total = codigos.len().max(1);
     let mut vendas = Vec::with_capacity(codigos.len());
     for (i, cod) in codigos.iter().enumerate() {
-        prog(format!("Lendo orçamento {cod} ({}/{})", i + 1, codigos.len()), meio + (ate - meio) * i as f32 / total as f32);
+        prog(format!("Lendo orçamento {cod} ({}/{})", i + 1, codigos.len()), de + (ate - de) * i as f32 / total as f32);
         match c.chamar(Method::GET, &format!("/v1/vendas/{cod}"), None).await? {
             // Pode ter virado venda, sido arquivado ou excluído entre a listagem e o detalhe.
             (200..=299, v) if orcamento_valido(&v) => vendas.push(v),
@@ -214,6 +237,57 @@ async fn ler_orcamentos(c: &mut Coletor<'_>, prog: &impl Fn(String, f32), de: f3
         }
     }
     Ok(vendas)
+}
+
+/// Vendas concluídas lidas nesta sincronização.
+struct Concluidas {
+    /// Todas as vendas concluídas da listagem (as outras saem do banco).
+    validas: Vec<i64>,
+    /// Detalhes lidos agora: (código, linha da listagem, detalhe).
+    lidas: Vec<(i64, Value, Value)>,
+    /// Ficaram para a próxima sincronização (o eGestor falhou no meio).
+    faltaram: usize,
+}
+
+/// Lê o detalhe só das vendas concluídas novas ou alteradas. Se o eGestor falhar
+/// no meio, fica o que já foi lido e o resto vem na próxima sincronização.
+async fn ler_concluidas(
+    c: &mut Coletor<'_>,
+    db: &sqlx::PgPool,
+    lista: &[Value],
+    prog: &impl Fn(String, f32),
+    de: f32,
+    ate: f32,
+) -> Result<Concluidas, AppError> {
+    let na_lista = concluidas_da_lista(lista);
+    let guardadas: HashMap<i64, Value> =
+        sqlx::query_as::<_, (i64, Value)>("SELECT codigo, resumo FROM egestor_vendas_concluidas")
+            .fetch_all(db)
+            .await?
+            .into_iter()
+            .collect();
+    let a_ler = concluidas_a_ler(&na_lista, &guardadas);
+    let total = a_ler.len().max(1);
+    let mut r = Concluidas { validas: na_lista.keys().copied().collect(), lidas: Vec::new(), faltaram: 0 };
+    for (i, cod) in a_ler.iter().enumerate() {
+        prog(format!("Lendo venda concluída {cod} ({}/{})", i + 1, a_ler.len()), de + (ate - de) * i as f32 / total as f32);
+        match c.chamar(Method::GET, &format!("/v1/vendas/{cod}"), None).await {
+            Ok((200..=299, v)) if venda_concluida(&v) => r.lidas.push((*cod, na_lista[cod].clone(), v)),
+            // Mudou entre a listagem e o detalhe: na próxima sincronização se resolve.
+            Ok((200..=299 | 404 | 410, _)) => r.validas.retain(|c| c != cod),
+            Ok((status, v)) => {
+                tracing::warn!("eGestor: /v1/vendas/{cod} → {status}: {v}; o resto das vendas concluídas fica para a próxima");
+                r.faltaram = a_ler.len() - i;
+                break;
+            }
+            Err(e) => {
+                tracing::warn!("eGestor: {e}; o resto das vendas concluídas fica para a próxima");
+                r.faltaram = a_ler.len() - i;
+                break;
+            }
+        }
+    }
+    Ok(r)
 }
 
 pub async fn sincronizar(state: &AppState) -> Result<Value, AppError> {
@@ -265,15 +339,34 @@ pub async fn sincronizar(state: &AppState) -> Result<Value, AppError> {
         .await?,
     );
 
-    // Pedidos de venda em orçamento (75% – 93%). Se o eGestor falhar aqui, o resto
-    // da sincronização vale e ficam os orçamentos da sincronização anterior.
-    let orcamentos = match ler_orcamentos(&mut c, &prog, 0.75, 0.93).await {
-        Ok(v) => Some(v),
-        Err(e) => {
-            tracing::warn!("eGestor: não consegui ler os orçamentos de venda; ficam os anteriores: {e}");
-            None
-        }
-    };
+    // Pedidos de venda (75% – 93%): a listagem serve aos orçamentos e às vendas
+    // concluídas. Se o eGestor falhar aqui, o resto da sincronização vale e ficam
+    // os pedidos da sincronização anterior.
+    let lista_vendas = c
+        .todas_paginas("/v1/vendas", |p, u, _| {
+            prog(format!("Listando pedidos de venda (página {p}/{u})"), 0.75 + 0.03 * p as f32 / u as f32)
+        })
+        .await
+        .inspect_err(|e| tracing::warn!("eGestor: não consegui listar os pedidos de venda; ficam os anteriores: {e}"))
+        .ok();
+    let mut orcamentos = None;
+    let mut concluidas = None;
+    if let Some(lista) = &lista_vendas {
+        orcamentos = match ler_orcamentos(&mut c, lista, &prog, 0.78, 0.84).await {
+            Ok(v) => Some(v),
+            Err(e) => {
+                tracing::warn!("eGestor: não consegui ler os orçamentos de venda; ficam os anteriores: {e}");
+                None
+            }
+        };
+        concluidas = match ler_concluidas(&mut c, db, lista, &prog, 0.84, 0.93).await {
+            Ok(v) => Some(v),
+            Err(e) => {
+                tracing::warn!("eGestor: não consegui ler as vendas concluídas; ficam as anteriores: {e}");
+                None
+            }
+        };
+    }
 
     // Produtos das OPs que a listagem não trouxe (ex.: inativos) (93% – 95%).
     let faltantes: Vec<i64> = citados_nas_ops(&ops).into_iter().filter(|c| !produtos.contains_key(c)).collect();
@@ -328,6 +421,9 @@ pub async fn sincronizar(state: &AppState) -> Result<Value, AppError> {
     if let Some(v) = &orcamentos {
         substituir(&mut tx, "egestor_vendas", "codigo", por_codigo(v.iter().cloned()).into_iter().collect()).await?;
     }
+    if let Some(v) = &concluidas {
+        gravar_concluidas(&mut tx, v).await?;
+    }
     gravar_ops(&mut tx, &ops, true).await?;
     gravar_ops(&mut tx, &fechadas.iter().map(|(_, v)| v.clone()).collect::<Vec<_>>(), false).await?;
     sqlx::query("UPDATE egestor_producao SET aberta = FALSE, atualizado_em = now() WHERE aberta AND NOT (codigo = ANY($1))")
@@ -349,6 +445,9 @@ pub async fn sincronizar(state: &AppState) -> Result<Value, AppError> {
         "categorias": categorias.len(),
         // `null` = não deu para ler nesta sincronização (ficaram os anteriores).
         "orcamentos": orcamentos.as_ref().map(Vec::len),
+        "vendas_concluidas": concluidas.as_ref().map(|v| v.validas.len()),
+        "vendas_concluidas_lidas": concluidas.as_ref().map(|v| v.lidas.len()),
+        "vendas_concluidas_pendentes": concluidas.as_ref().map(|v| v.faltaram),
         "parciais_descartados": descartados,
     }))
 }
@@ -369,6 +468,28 @@ async fn substituir(tx: &mut PgConnection, tabela: &str, chave: &str, itens: Vec
          WHERE {tabela}.dados IS DISTINCT FROM EXCLUDED.dados"
     )))
     .bind(&codigos)
+    .bind(&dados)
+    .execute(&mut *tx)
+    .await?;
+    Ok(())
+}
+
+/// Grava os detalhes lidos e tira as que deixaram de ser venda concluída.
+async fn gravar_concluidas(tx: &mut PgConnection, v: &Concluidas) -> Result<(), sqlx::Error> {
+    sqlx::query("DELETE FROM egestor_vendas_concluidas WHERE NOT (codigo = ANY($1))")
+        .bind(&v.validas)
+        .execute(&mut *tx)
+        .await?;
+    let codigos: Vec<i64> = v.lidas.iter().map(|(c, _, _)| *c).collect();
+    let resumos: Vec<Value> = v.lidas.iter().map(|(_, r, _)| r.clone()).collect();
+    let dados: Vec<Value> = v.lidas.iter().map(|(_, _, d)| d.clone()).collect();
+    sqlx::query(
+        "INSERT INTO egestor_vendas_concluidas (codigo, resumo, dados)
+         SELECT * FROM UNNEST($1::bigint[], $2::jsonb[], $3::jsonb[])
+         ON CONFLICT (codigo) DO UPDATE SET resumo = EXCLUDED.resumo, dados = EXCLUDED.dados, atualizado_em = now()",
+    )
+    .bind(&codigos)
+    .bind(&resumos)
     .bind(&dados)
     .execute(&mut *tx)
     .await?;
@@ -443,6 +564,36 @@ mod tests {
             json!({"codigo": 42, "situacao": 10, "ativo": true, "tags": ["ARQUIVADOS ANTIGOS"]}),
         ];
         assert_eq!(orcamentos_da_lista(&lista), [12, 42, 775]);
+    }
+
+    #[test]
+    fn so_vendas_concluidas_validas() {
+        let lista = [
+            json!({"codigo": 1, "situacao": 50, "ativo": true}),
+            json!({"codigo": 2, "situacao": 10, "ativo": true}),
+            json!({"codigo": 3, "situacao": "50", "ativo": false}),
+            json!({"codigo": 4, "situacao": 50, "tags": ["06-FATURADO"]}),
+            json!({"codigo": 5, "situacao": 50, "tags": ["Cancelado"]}),
+            json!({"codigo": 6, "situacao": 50, "tags": ["ARQUIVADO"]}),
+        ];
+        assert_eq!(concluidas_da_lista(&lista).keys().copied().collect::<Vec<_>>(), [1, 4]);
+    }
+
+    #[test]
+    fn so_le_o_detalhe_das_vendas_novas_ou_alteradas() {
+        let lista = concluidas_da_lista(&[
+            json!({"codigo": 1, "situacao": 50, "valorTotal": 10}),
+            json!({"codigo": 2, "situacao": 50, "valorTotal": 20}),
+            json!({"codigo": 3, "situacao": 50, "valorTotal": 30}),
+        ]);
+        let guardadas: HashMap<i64, Value> = [
+            (1, json!({"codigo": 1, "situacao": 50, "valorTotal": 10})),
+            (2, json!({"codigo": 2, "situacao": 50, "valorTotal": 25})),
+            (9, json!({"codigo": 9, "situacao": 50})),
+        ]
+        .into_iter()
+        .collect();
+        assert_eq!(concluidas_a_ler(&lista, &guardadas), [2, 3]);
     }
 
     #[test]
