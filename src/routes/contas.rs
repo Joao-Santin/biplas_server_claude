@@ -35,7 +35,8 @@ use crate::{
 
 /// Telas que o administrador pode liberar. "Geral" (em Configurações) é de
 /// todos; "Permissões", só do administrador.
-pub const TELAS: [&str; 8] = ["resumo", "necessidades", "mao_de_obra", "ops", "alertas", "produtos", "historico", "ativos"];
+pub const TELAS: [&str; 9] =
+    ["resumo", "necessidades", "mao_de_obra", "ops", "alertas", "produtos", "qualidade", "historico", "ativos"];
 /// Liberadas numa conta nova (o administrador muda antes ou depois de autorizar).
 const TELAS_INICIAIS: [&str; 6] = ["resumo", "necessidades", "mao_de_obra", "ops", "alertas", "produtos"];
 
@@ -151,6 +152,15 @@ pub(crate) async fn conta_da_sessao(state: &AppState, headers: &HeaderMap) -> Re
     let conta = conta.ok_or_else(|| AppError::NaoAutenticado("Sessão encerrada. Entre de novo.".into()))?;
     if !conta.aprovado {
         return Err(AppError::Proibido("Sua conta não está autorizada pelo administrador.".into()));
+    }
+    Ok(conta)
+}
+
+/// Conta da sessão, se ela pode abrir a tela (o administrador abre todas).
+pub(crate) async fn exigir_tela(state: &AppState, headers: &HeaderMap, tela: &str) -> Result<Conta, AppError> {
+    let conta = conta_da_sessao(state, headers).await?;
+    if !conta.admin && !conta.telas.iter().any(|t| t == tela) {
+        return Err(AppError::Proibido(format!("Sua conta não tem acesso à tela \"{tela}\". Peça ao administrador.")));
     }
     Ok(conta)
 }

@@ -1,5 +1,6 @@
 mod contas;
 mod dados;
+mod dados_op;
 mod eventos;
 pub mod historico;
 mod panorama;
@@ -25,6 +26,7 @@ use crate::{egestor, error::AppError, sincronizacao, state::AppState, trello};
 /// - `/api/fontes`, `/api/eventos` — dados recebidos de outras fontes (PostgreSQL)
 /// - `/api/panorama/contas/*` — contas e permissões do Panorama de Injetados
 /// - `/api/panorama/perfis/*` — perfis de visualização (filtros e colunas) de cada conta
+/// - `/api/panorama/dados-op/*` — dados p/ OP (criticidade, volume, atenções) de cada produto
 /// - `/api/rh/*`               — AFD e informações adicionais do Apurador de Ponto
 ///
 /// Tudo sob `/api` exige `x-api-key` quando `API_KEY` está definida.
@@ -37,6 +39,7 @@ pub fn build(state: AppState) -> Router {
         .merge(panorama::router())
         .merge(contas::router())
         .merge(perfis::router())
+        .merge(dados_op::router())
         .merge(rh::router())
         .merge(historico::router())
         .merge(sincronizacao::router())
