@@ -1,3 +1,4 @@
+mod checklists;
 mod contas;
 mod dados;
 mod dados_op;
@@ -6,6 +7,7 @@ pub mod historico;
 mod panorama;
 mod perfis;
 mod rh;
+mod versoes;
 
 use axum::{
     Json, Router,
@@ -27,6 +29,8 @@ use crate::{egestor, error::AppError, sincronizacao, state::AppState, trello};
 /// - `/api/panorama/contas/*` — contas e permissões do Panorama de Injetados
 /// - `/api/panorama/perfis/*` — perfis de visualização (filtros e colunas) de cada conta
 /// - `/api/panorama/dados-op/*` — dados p/ OP (criticidade, volume, atenções) de cada produto
+/// - `/api/panorama/checklists/*` — checklists de inspeção (modelos com itens e opções de resposta)
+/// - `/api/panorama/{dados-op,checklists}/{id}/versoes` — versões guardadas desses documentos
 /// - `/api/rh/*`               — AFD e informações adicionais do Apurador de Ponto
 ///
 /// Tudo sob `/api` exige `x-api-key` quando `API_KEY` está definida.
@@ -40,6 +44,8 @@ pub fn build(state: AppState) -> Router {
         .merge(contas::router())
         .merge(perfis::router())
         .merge(dados_op::router())
+        .merge(checklists::router())
+        .merge(versoes::router())
         .merge(rh::router())
         .merge(historico::router())
         .merge(sincronizacao::router())

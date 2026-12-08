@@ -10,6 +10,7 @@
 //! Ler é livre (o terminal de operação lê sem conta). Gravar exige uma conta
 //! do Panorama com a tela "qualidade". Cada produto fica em no máximo um
 //! registro. Mudanças são avisadas em `/api/notificacoes` (recurso `dados_op`).
+//! Cada gravação que muda algo cria uma versão nova (ver `versoes`).
 
 use axum::{
     Json, Router,
@@ -26,6 +27,7 @@ use crate::{
     routes::{
         contas::exigir_tela,
         historico::{Autor, registrar},
+        versoes,
     },
     sincronizacao::origem,
     state::AppState,
@@ -47,29 +49,61 @@ struct DadoOp {
     /// Códigos (eGestor) dos produtos, em ordem.
     produtos: Vec<i64>,
     criticidade: i16,
+    /// Checklist chamada pela criticidade (`/api/panorama/checklists`).
+    checklist_criticidade: Option<i64>,
+    /// Checklist de setup.
+    checklist_setup: Option<i64>,
     tipo_volume: i64,
     qtd_volume: f64,
     atencoes: String,
     criado_em: DateTime<Utc>,
     atualizado_em: DateTime<Utc>,
     atualizado_por: Option<String>,
+    /// 1, 2, 3... (ver `versoes`).
+    versao: i32,
+}
+
+impl DadoOp {
+    /// Os campos já são os que estão gravados (salvar não muda nada).
+    fn igual(&self, c: &Campos) -> bool {
+        self.produtos == c.produtos
+            && self.criticidade == c.criticidade
+            && self.checklist_criticidade == c.checklist_criticidade
+            && self.checklist_setup == c.checklist_setup
+            && self.tipo_volume == c.tipo_volume
+            && self.qtd_volume == c.qtd_volume
+            && self.atencoes == c.atencoes
+    }
 }
 
 #[derive(Debug, Deserialize)]
 struct Campos {
     produtos: Vec<i64>,
     criticidade: i16,
+    #[serde(default)]
+    checklist_criticidade: Option<i64>,
+    #[serde(default)]
+    checklist_setup: Option<i64>,
     tipo_volume: i64,
     qtd_volume: f64,
     #[serde(default)]
     atencoes: String,
 }
 
+/// Checklist apontada que não existe (foi excluída) vira 400.
+fn erro_checklist(e: sqlx::Error) -> AppError {
+    if e.as_database_error().is_some_and(|d| d.is_foreign_key_violation()) {
+        AppError::BadRequest("A checklist escolhida não existe mais. Atualize e escolha de novo.".into())
+    } else {
+        e.into()
+    }
+}
+
 /// Começo das consultas de `DadoOp` (o sqlx só aceita SQL fixo: monta com `concat!`).
 macro_rules! select {
     () => {
-        "SELECT d.id, d.criticidade, d.tipo_volume, d.qtd_volume, d.atencoes,
-        d.criado_em, d.atualizado_em, d.atualizado_por,
+        "SELECT d.id, d.criticidade, d.checklist_criticidade, d.checklist_setup, d.tipo_volume, d.qtd_volume, d.atencoes,
+        d.criado_em, d.atualizado_em, d.atualizado_por, d.versao,
         COALESCE(array_agg(i.cod_produto ORDER BY i.cod_produto) FILTER (WHERE i.cod_produto IS NOT NULL), '{}') AS produtos
     FROM panorama_dados_op d LEFT JOIN panorama_dados_op_itens i ON i.dado_op_id = d.id "
     };
@@ -95,9 +129,20 @@ fn validar(c: &mut Campos) -> Result<(), AppError> {
     Ok(())
 }
 
-async fn buscar(state: &AppState, id: i64) -> Result<Option<DadoOp>, AppError> {
+async fn buscar<'e>(db: impl sqlx::PgExecutor<'e>, id: i64) -> Result<Option<DadoOp>, AppError> {
     let sql = concat!(select!(), "WHERE d.id = $1 GROUP BY d.id");
-    Ok(sqlx::query_as(sql).bind(id).fetch_optional(state.db()?).await?)
+    Ok(sqlx::query_as(sql).bind(id).fetch_optional(db).await?)
+}
+
+fn nao_existe() -> AppError {
+    AppError::NotFound("Esse registro de dados p/ OP não existe mais.".into())
+}
+
+/// Lê o registro gravado na transação e guarda como versão nova.
+async fn guardar_versao(tx: &mut sqlx::PgConnection, id: i64, autor: &Autor) -> Result<DadoOp, AppError> {
+    let d = buscar(&mut *tx, id).await?.ok_or_else(nao_existe)?;
+    versoes::gravar(tx, versoes::DADOS_OP, id, d.versao, &d, autor.usuario.as_deref()).await?;
+    Ok(d)
 }
 
 /// GET /api/panorama/dados-op — todos, do mais antigo ao mais novo.
@@ -114,7 +159,7 @@ async fn do_produto(State(state): State<AppState>, Path(cod): Path<i64>) -> Resu
         .await?;
     let nao_tem = || AppError::NotFound(format!("O produto {cod} não tem dados p/ OP."));
     let id = id.ok_or_else(nao_tem)?;
-    buscar(&state, id).await?.map(Json).ok_or_else(nao_tem)
+    buscar(state.db()?, id).await?.map(Json).ok_or_else(nao_tem)
 }
 
 /// Grava os produtos do registro `id` (troca os que havia). Produto que já está
@@ -155,12 +200,16 @@ fn detalhe(d: &DadoOp) -> serde_json::Value {
         "id": d.id,
         "produtos": d.produtos,
         "criticidade": d.criticidade,
+        "checklist_criticidade": d.checklist_criticidade,
+        "checklist_setup": d.checklist_setup,
         "tipo_volume": d.tipo_volume,
         "qtd_volume": d.qtd_volume,
+        "versao": d.versao,
     })
 }
 
-/// POST /api/panorama/dados-op — `{"produtos", "criticidade", "tipo_volume", "qtd_volume", "atencoes"}`.
+/// POST /api/panorama/dados-op — `{"produtos", "criticidade", "checklist_criticidade", "checklist_setup",
+/// "tipo_volume", "qtd_volume", "atencoes"}` (as checklists são opcionais).
 async fn criar(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -171,25 +220,30 @@ async fn criar(
     exigir_tela(&state, &headers, TELA).await?;
     let mut tx = state.db()?.begin().await?;
     let id: i64 = sqlx::query_scalar(
-        "INSERT INTO panorama_dados_op (criticidade, tipo_volume, qtd_volume, atencoes, atualizado_por)
-         VALUES ($1, $2, $3, $4, $5) RETURNING id",
+        "INSERT INTO panorama_dados_op (criticidade, tipo_volume, qtd_volume, atencoes, atualizado_por,
+             checklist_criticidade, checklist_setup)
+         VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING id",
     )
     .bind(c.criticidade)
     .bind(c.tipo_volume)
     .bind(c.qtd_volume)
     .bind(&c.atencoes)
     .bind(&autor.usuario)
+    .bind(c.checklist_criticidade)
+    .bind(c.checklist_setup)
     .fetch_one(&mut *tx)
-    .await?;
+    .await
+    .map_err(erro_checklist)?;
     gravar_itens(&mut tx, id, &c.produtos).await?;
+    let d = guardar_versao(&mut tx, id, &autor).await?;
     tx.commit().await?;
-    let d = buscar(&state, id).await?.ok_or_else(|| AppError::Internal("registro criado sumiu".into()))?;
     state.hub.dados_mudaram("dados_op", origem(&headers));
     registrar(&state, &autor, "dado_op_criado", detalhe(&d)).await;
     Ok((StatusCode::CREATED, Json(d)))
 }
 
-/// PUT /api/panorama/dados-op/{id} — mesmos campos do POST; troca tudo.
+/// PUT /api/panorama/dados-op/{id} — mesmos campos do POST; troca tudo. Se algo
+/// mudou, soma 1 à versão; se não, devolve o registro como está.
 async fn atualizar(
     State(state): State<AppState>,
     Path(id): Path<i64>,
@@ -200,9 +254,20 @@ async fn atualizar(
     validar(&mut c)?;
     exigir_tela(&state, &headers, TELA).await?;
     let mut tx = state.db()?.begin().await?;
+    // Trava o registro: duas gravações ao mesmo tempo não pegam a mesma versão.
+    sqlx::query("SELECT 1 FROM panorama_dados_op WHERE id = $1 FOR UPDATE")
+        .bind(id)
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or_else(nao_existe)?;
+    let atual = buscar(&mut *tx, id).await?.ok_or_else(nao_existe)?;
+    if atual.igual(&c) {
+        return Ok(Json(atual));
+    }
     let achou = sqlx::query(
         "UPDATE panorama_dados_op SET criticidade = $2, tipo_volume = $3, qtd_volume = $4, atencoes = $5,
-             atualizado_por = $6, atualizado_em = now()
+             atualizado_por = $6, atualizado_em = now(), checklist_criticidade = $7, checklist_setup = $8,
+             versao = versao + 1
          WHERE id = $1",
     )
     .bind(id)
@@ -211,16 +276,19 @@ async fn atualizar(
     .bind(c.qtd_volume)
     .bind(&c.atencoes)
     .bind(&autor.usuario)
+    .bind(c.checklist_criticidade)
+    .bind(c.checklist_setup)
     .execute(&mut *tx)
-    .await?
+    .await
+    .map_err(erro_checklist)?
     .rows_affected()
         > 0;
     if !achou {
-        return Err(AppError::NotFound("Esse registro de dados p/ OP não existe mais.".into()));
+        return Err(nao_existe());
     }
     gravar_itens(&mut tx, id, &c.produtos).await?;
+    let d = guardar_versao(&mut tx, id, &autor).await?;
     tx.commit().await?;
-    let d = buscar(&state, id).await?.ok_or_else(|| AppError::NotFound("Esse registro de dados p/ OP não existe mais.".into()))?;
     state.hub.dados_mudaram("dados_op", origem(&headers));
     registrar(&state, &autor, "dado_op_alterado", detalhe(&d)).await;
     Ok(Json(d))
@@ -234,7 +302,7 @@ async fn excluir(
     autor: Autor,
 ) -> Result<StatusCode, AppError> {
     exigir_tela(&state, &headers, TELA).await?;
-    let d = buscar(&state, id).await?.ok_or_else(|| AppError::NotFound("Esse registro de dados p/ OP não existe mais.".into()))?;
+    let d = buscar(state.db()?, id).await?.ok_or_else(nao_existe)?;
     sqlx::query("DELETE FROM panorama_dados_op WHERE id = $1").bind(id).execute(state.db()?).await?;
     state.hub.dados_mudaram("dados_op", origem(&headers));
     registrar(&state, &autor, "dado_op_excluido", detalhe(&d)).await;
@@ -246,7 +314,15 @@ mod tests {
     use super::*;
 
     fn campos() -> Campos {
-        Campos { produtos: vec![3, 1, 3], criticidade: 2, tipo_volume: 9, qtd_volume: 50.0, atencoes: "  cuidado  ".into() }
+        Campos {
+            produtos: vec![3, 1, 3],
+            criticidade: 2,
+            checklist_criticidade: None,
+            checklist_setup: Some(1),
+            tipo_volume: 9,
+            qtd_volume: 50.0,
+            atencoes: "  cuidado  ".into(),
+        }
     }
 
     #[test]
