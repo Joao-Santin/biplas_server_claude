@@ -1,3 +1,4 @@
+mod area_trabalho;
 mod checklists;
 mod contas;
 mod dados;
@@ -28,6 +29,7 @@ use crate::{egestor, error::AppError, sincronizacao, state::AppState, trello};
 /// - `/api/fontes`, `/api/eventos` — dados recebidos de outras fontes (PostgreSQL)
 /// - `/api/panorama/contas/*` — contas e permissões do Panorama de Injetados
 /// - `/api/panorama/perfis/*` — perfis de visualização (filtros e colunas) de cada conta
+/// - `/api/panorama/area-de-trabalho` — janelas abertas (tela, posição, tamanho) de cada conta
 /// - `/api/panorama/dados-op/*` — dados p/ OP (criticidade, volume, atenções) de cada produto
 /// - `/api/panorama/checklists/*` — checklists de inspeção (modelos com itens e opções de resposta)
 /// - `/api/panorama/{dados-op,checklists}/{id}/versoes` — versões guardadas desses documentos
@@ -43,6 +45,7 @@ pub fn build(state: AppState) -> Router {
         .merge(panorama::router())
         .merge(contas::router())
         .merge(perfis::router())
+        .merge(area_trabalho::router())
         .merge(dados_op::router())
         .merge(checklists::router())
         .merge(versoes::router())
