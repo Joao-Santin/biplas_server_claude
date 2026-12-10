@@ -1,4 +1,4 @@
-//! Versões dos documentos da Qualidade (Dados p/ OP e checklists).
+//! Versões dos documentos da Qualidade (Dados p/ OP, checklists e FIQI).
 //!
 //! Cada gravação que muda o documento soma 1 à `versao` (a primeira é 1) e
 //! guarda o documento inteiro em `panorama_qualidade_versoes`. Na tela a versão
@@ -10,6 +10,8 @@
 //! - `GET /api/panorama/dados-op/{id}/versoes/{versao}`
 //! - `GET /api/panorama/checklists/{id}/versoes`
 //! - `GET /api/panorama/checklists/{id}/versoes/{versao}`
+//! - `GET /api/panorama/fiqi/{id}/versoes`
+//! - `GET /api/panorama/fiqi/{id}/versoes/{versao}`
 //!
 //! Ler é livre, como os próprios documentos.
 
@@ -26,6 +28,7 @@ use crate::{error::AppError, state::AppState};
 
 pub const DADOS_OP: &str = "dados_op";
 pub const CHECKLIST: &str = "checklist";
+pub const FIQI: &str = "fiqi";
 
 pub fn router() -> Router<AppState> {
     Router::new()
@@ -33,6 +36,8 @@ pub fn router() -> Router<AppState> {
         .route("/panorama/dados-op/{id}/versoes/{versao}", get(ler_dados_op))
         .route("/panorama/checklists/{id}/versoes", get(listar_checklist))
         .route("/panorama/checklists/{id}/versoes/{versao}", get(ler_checklist))
+        .route("/panorama/fiqi/{id}/versoes", get(listar_fiqi))
+        .route("/panorama/fiqi/{id}/versoes/{versao}", get(ler_fiqi))
 }
 
 /// Versão `n` (1, 2, 3...) como aparece na tela: 1 → "1.0", 10 → "1.9", 11 → "2.0".
@@ -115,6 +120,14 @@ async fn listar_checklist(State(s): State<AppState>, Path(id): Path<i64>) -> Res
 
 async fn ler_checklist(State(s): State<AppState>, Path((id, versao)): Path<(i64, i32)>) -> Result<Json<Versao>, AppError> {
     ler(&s, CHECKLIST, id, versao).await
+}
+
+async fn listar_fiqi(State(s): State<AppState>, Path(id): Path<i64>) -> Result<Json<Vec<Versao>>, AppError> {
+    listar(&s, FIQI, id).await
+}
+
+async fn ler_fiqi(State(s): State<AppState>, Path((id, versao)): Path<(i64, i32)>) -> Result<Json<Versao>, AppError> {
+    ler(&s, FIQI, id, versao).await
 }
 
 #[cfg(test)]

@@ -53,6 +53,8 @@ struct DadoOp {
     checklist_criticidade: Option<i64>,
     /// Checklist de setup.
     checklist_setup: Option<i64>,
+    /// FIQI dos produtos (`/api/panorama/fiqi`).
+    fiqi: Option<i64>,
     tipo_volume: i64,
     qtd_volume: f64,
     atencoes: String,
@@ -70,6 +72,7 @@ impl DadoOp {
             && self.criticidade == c.criticidade
             && self.checklist_criticidade == c.checklist_criticidade
             && self.checklist_setup == c.checklist_setup
+            && self.fiqi == c.fiqi
             && self.tipo_volume == c.tipo_volume
             && self.qtd_volume == c.qtd_volume
             && self.atencoes == c.atencoes
@@ -84,16 +87,18 @@ struct Campos {
     checklist_criticidade: Option<i64>,
     #[serde(default)]
     checklist_setup: Option<i64>,
+    #[serde(default)]
+    fiqi: Option<i64>,
     tipo_volume: i64,
     qtd_volume: f64,
     #[serde(default)]
     atencoes: String,
 }
 
-/// Checklist apontada que não existe (foi excluída) vira 400.
+/// Checklist ou FIQI apontada que não existe (foi excluída) vira 400.
 fn erro_checklist(e: sqlx::Error) -> AppError {
     if e.as_database_error().is_some_and(|d| d.is_foreign_key_violation()) {
-        AppError::BadRequest("A checklist escolhida não existe mais. Atualize e escolha de novo.".into())
+        AppError::BadRequest("A checklist ou a FIQI escolhida não existe mais. Atualize e escolha de novo.".into())
     } else {
         e.into()
     }
@@ -102,7 +107,7 @@ fn erro_checklist(e: sqlx::Error) -> AppError {
 /// Começo das consultas de `DadoOp` (o sqlx só aceita SQL fixo: monta com `concat!`).
 macro_rules! select {
     () => {
-        "SELECT d.id, d.criticidade, d.checklist_criticidade, d.checklist_setup, d.tipo_volume, d.qtd_volume, d.atencoes,
+        "SELECT d.id, d.criticidade, d.checklist_criticidade, d.checklist_setup, d.fiqi, d.tipo_volume, d.qtd_volume, d.atencoes,
         d.criado_em, d.atualizado_em, d.atualizado_por, d.versao,
         COALESCE(array_agg(i.cod_produto ORDER BY i.cod_produto) FILTER (WHERE i.cod_produto IS NOT NULL), '{}') AS produtos
     FROM panorama_dados_op d LEFT JOIN panorama_dados_op_itens i ON i.dado_op_id = d.id "
@@ -202,14 +207,15 @@ fn detalhe(d: &DadoOp) -> serde_json::Value {
         "criticidade": d.criticidade,
         "checklist_criticidade": d.checklist_criticidade,
         "checklist_setup": d.checklist_setup,
+        "fiqi": d.fiqi,
         "tipo_volume": d.tipo_volume,
         "qtd_volume": d.qtd_volume,
         "versao": d.versao,
     })
 }
 
-/// POST /api/panorama/dados-op — `{"produtos", "criticidade", "checklist_criticidade", "checklist_setup",
-/// "tipo_volume", "qtd_volume", "atencoes"}` (as checklists são opcionais).
+/// POST /api/panorama/dados-op — `{"produtos", "criticidade", "checklist_criticidade", "checklist_setup", "fiqi",
+/// "tipo_volume", "qtd_volume", "atencoes"}` (as checklists e a FIQI são opcionais).
 async fn criar(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -221,8 +227,8 @@ async fn criar(
     let mut tx = state.db()?.begin().await?;
     let id: i64 = sqlx::query_scalar(
         "INSERT INTO panorama_dados_op (criticidade, tipo_volume, qtd_volume, atencoes, atualizado_por,
-             checklist_criticidade, checklist_setup)
-         VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING id",
+             checklist_criticidade, checklist_setup, fiqi)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8) RETURNING id",
     )
     .bind(c.criticidade)
     .bind(c.tipo_volume)
@@ -231,6 +237,7 @@ async fn criar(
     .bind(&autor.usuario)
     .bind(c.checklist_criticidade)
     .bind(c.checklist_setup)
+    .bind(c.fiqi)
     .fetch_one(&mut *tx)
     .await
     .map_err(erro_checklist)?;
@@ -267,7 +274,7 @@ async fn atualizar(
     let achou = sqlx::query(
         "UPDATE panorama_dados_op SET criticidade = $2, tipo_volume = $3, qtd_volume = $4, atencoes = $5,
              atualizado_por = $6, atualizado_em = now(), checklist_criticidade = $7, checklist_setup = $8,
-             versao = versao + 1
+             fiqi = $9, versao = versao + 1
          WHERE id = $1",
     )
     .bind(id)
@@ -278,6 +285,7 @@ async fn atualizar(
     .bind(&autor.usuario)
     .bind(c.checklist_criticidade)
     .bind(c.checklist_setup)
+    .bind(c.fiqi)
     .execute(&mut *tx)
     .await
     .map_err(erro_checklist)?
@@ -319,6 +327,7 @@ mod tests {
             criticidade: 2,
             checklist_criticidade: None,
             checklist_setup: Some(1),
+            fiqi: None,
             tipo_volume: 9,
             qtd_volume: 50.0,
             atencoes: "  cuidado  ".into(),

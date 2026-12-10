@@ -4,6 +4,7 @@ mod contas;
 mod dados;
 mod dados_op;
 mod eventos;
+mod fiqi;
 pub mod historico;
 mod panorama;
 mod perfis;
@@ -32,7 +33,8 @@ use crate::{egestor, error::AppError, sincronizacao, state::AppState, trello};
 /// - `/api/panorama/area-de-trabalho` — janelas abertas (tela, posição, tamanho) de cada conta
 /// - `/api/panorama/dados-op/*` — dados p/ OP (criticidade, volume, atenções) de cada produto
 /// - `/api/panorama/checklists/*` — checklists de inspeção (modelos com itens e opções de resposta)
-/// - `/api/panorama/{dados-op,checklists}/{id}/versoes` — versões guardadas desses documentos
+/// - `/api/panorama/fiqi/*` — FIQI (ficha de inspeção de qualidade individual) e os anexos dela
+/// - `/api/panorama/{dados-op,checklists,fiqi}/{id}/versoes` — versões guardadas desses documentos
 /// - `/api/rh/*`               — AFD e informações adicionais do Apurador de Ponto
 ///
 /// Tudo sob `/api` exige `x-api-key` quando `API_KEY` está definida.
@@ -48,6 +50,7 @@ pub fn build(state: AppState) -> Router {
         .merge(area_trabalho::router())
         .merge(dados_op::router())
         .merge(checklists::router())
+        .merge(fiqi::router())
         .merge(versoes::router())
         .merge(rh::router())
         .merge(historico::router())
